@@ -1,7 +1,6 @@
 import nodeCrypto from "node:crypto";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import url from "node:url";
 import {
@@ -238,6 +237,7 @@ function distToSegment(px: number, pz: number, ax: number, az: number, bx: numbe
 function loadBundledLiveSeed(): Partial<PersistedWorldFile> | null {
   const currentDir = path.dirname(url.fileURLToPath(import.meta.url));
   const candidates = [
+    path.resolve(process.cwd(), "data", "live_world_seed.json"),
     path.join(currentDir, "data", "live_world_seed.json"),
     path.resolve(process.cwd(), "src", "data", "live_world_seed.json"),
   ];
@@ -281,7 +281,6 @@ export class WorldStore {
   private activeJobPromises = new Map<string, Promise<void>>();
   private integrationQueue = new Set<string>();
   private integrationRunning = false;
-  private rateLimits = new Map<string, { count: number; windowStart: number }>();
   private trafficIncidents = new Map<string, TrafficIncidentRecord>();
   private observerWeaveTimer: ReturnType<typeof setTimeout> | null = null;
   private lastObserverWeaveAt = 0;
@@ -296,7 +295,7 @@ export class WorldStore {
     this.persistPath =
       opts.persistPath ||
       opts.getEnv().WORLD_STATE_PATH ||
-      path.join(os.tmpdir(), "geminisland-aistudio-world-v1.json");
+      path.resolve(process.cwd(), "data", "world-state.json");
 
     this.initFromSeedAndDisk();
   }
@@ -815,51 +814,6 @@ export class WorldStore {
     };
   }
 
-  private checkWindowBucket(
-    bucket: string,
-    maxCount: number,
-    windowMs: number,
-    now: number,
-  ): { allowed: boolean; retryAfterSec?: number } {
-    const row = this.rateLimits.get(bucket);
-    if (!row || now - row.windowStart > windowMs) {
-      return { allowed: true };
-    }
-    if (row.count >= maxCount) {
-      return {
-        allowed: false,
-        retryAfterSec: Math.max(5, Math.ceil((windowMs - (now - row.windowStart)) / 1000)),
-      };
-    }
-    return { allowed: true };
-  }
-
-  private incrementWindowBucket(bucket: string, windowMs: number, now: number): void {
-    const existing = this.rateLimits.get(bucket);
-    if (existing) {
-      // Refresh LRU insertion order
-      this.rateLimits.delete(bucket);
-      if (now - existing.windowStart > windowMs) {
-        this.rateLimits.set(bucket, { count: 1, windowStart: now });
-      } else {
-        existing.count += 1;
-        this.rateLimits.set(bucket, existing);
-      }
-      return;
-    }
-    if (this.rateLimits.size >= 2048) {
-      for (const [k, v] of this.rateLimits.entries()) {
-        if (now - v.windowStart > 25 * 60 * 60 * 1000) this.rateLimits.delete(k);
-      }
-      while (this.rateLimits.size >= 2048) {
-        const oldestKey = this.rateLimits.keys().next().value;
-        if (!oldestKey) break;
-        this.rateLimits.delete(oldestKey);
-      }
-    }
-    this.rateLimits.set(bucket, { count: 1, windowStart: now });
-  }
-
   private computeJobInfo(target: BuildJobRecord): BuildQueueJobInfo {
     const now = Date.now();
     const sculptingRows = this.jobs.filter((j) => j.status === "sculpting");
@@ -1019,17 +973,6 @@ export class WorldStore {
       );
     }
 
-    const existingTodayId = this.lookupTodayCreation(input.cookieId, input.dayKey);
-    if (existingTodayId) {
-      return {
-        ok: false,
-        status: 403,
-        alreadyPlaced: true,
-        myCreationId: existingTodayId,
-        error: "You've already added your creation for today — come back tomorrow to add another!",
-      };
-    }
-
     if (input.prompt) {
       const policyCheck = checkIslandContentPolicy(input.prompt);
       if (!policyCheck.allowed) {
@@ -1071,43 +1014,6 @@ export class WorldStore {
         error: "The GeminIsland build queue is full right now — please try again in 20 seconds.",
       };
     }
-
-    const visitorWindowMs = 15 * 60 * 1000;
-    const dailyWindowMs = 24 * 60 * 60 * 1000;
-
-    const ip15mCheck = this.checkWindowBucket(`gen_ip_15m:${ipKey}`, 6, visitorWindowMs, now);
-    if (!ip15mCheck.allowed) {
-      return {
-        ok: false,
-        status: 429,
-        retryAfterSec: ip15mCheck.retryAfterSec,
-        error: `Please wait ${ip15mCheck.retryAfterSec ?? 45}s before trying again.`,
-      };
-    }
-
-    const ipDailyCheck = this.checkWindowBucket(`gen_ip_day:${ipKey}`, 12, dailyWindowMs, now);
-    if (!ipDailyCheck.allowed) {
-      return {
-        ok: false,
-        status: 429,
-        retryAfterSec: ipDailyCheck.retryAfterSec,
-        error: "Daily build limit reached for this network — please try again later.",
-      };
-    }
-
-    const cidCheck = this.checkWindowBucket(`gen_cid:${input.cookieId}`, 8, visitorWindowMs, now);
-    if (!cidCheck.allowed) {
-      return {
-        ok: false,
-        status: 429,
-        retryAfterSec: cidCheck.retryAfterSec,
-        error: `Please wait ${cidCheck.retryAfterSec ?? 45}s before trying again.`,
-      };
-    }
-
-    this.incrementWindowBucket(`gen_ip_15m:${ipKey}`, visitorWindowMs, now);
-    this.incrementWindowBucket(`gen_ip_day:${ipKey}`, dailyWindowMs, now);
-    this.incrementWindowBucket(`gen_cid:${input.cookieId}`, visitorWindowMs, now);
 
     const jobId = `job-${now.toString(36)}-${nodeCrypto.randomUUID().replace(/-/g, "").slice(0, 6)}`;
     const record: BuildJobRecord = {
@@ -1785,16 +1691,6 @@ export class WorldStore {
   }
 
   public async placeCreation(input: PlaceCreationInput): Promise<PlaceCreationResult> {
-    const existingId = this.lookupTodayCreation(input.cookieId, input.dayKey);
-    if (existingId) {
-      return {
-        ok: false,
-        alreadyPlaced: true,
-        myCreationId: existingId,
-        error: "You've already added your creation for today — come back tomorrow to add another!",
-      };
-    }
-
     const cleanPrompt = sanitizePlainText(input.creatorPrompt, 240, true);
     const bp = normalizeAndGroundBlueprint(input.blueprintRaw, "Island Creation", {
       contextText: cleanPrompt,

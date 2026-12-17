@@ -1,17 +1,8 @@
-import { GoogleGenAI } from "@google/genai";
 import { redactSecrets, safeLogWarn } from "./security";
 
-export function createGeminiSdkClient(apiKey?: string): GoogleGenAI {
-  const resolvedKey = apiKey?.trim() || process.env.GEMINI_API_KEY?.trim() || "";
-  return new GoogleGenAI({
-    apiKey: resolvedKey,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
-}
+// Alibaba Cloud Bailian (Model Studio) OpenAI-compatible endpoint.
+export const BAILIAN_BASE_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+export const BAILIAN_IMAGE_MODEL = "wan2.7-image";
 
 export type GeminiCallMode = "sculpt" | "critic" | "director";
 
@@ -24,34 +15,23 @@ export interface GeminiAttemptRecord {
 }
 
 /**
- * Public Gemini model cascade for 3D voxel blueprint sculpting & critique:
- *  - `gemini-4-hydrogen`: primary Gemini 4 Hydrogen model
- *  - `gemini-4-neon`: Gemini 4 Neon fallback
- *  - `gemini-3.8-flash`: Gemini 3.8 Flash safety-net model
+ * Bailian model cascade for 3D voxel blueprint sculpting & critique
+ * (the HYDROGEN / NEON names are the legacy tier labels):
+ *  - primary tier: `qwen4-max` (vision + strong reasoning)
+ *  - secondary tier: `glm-5.4`
+ *  - safety net: `qwen3.8-flash` (fast, vision)
  */
 export const DEFAULT_HYDROGEN_MODELS = [
-  "gemini-4-hydrogen",
+  "qwen4-max",
 ] as const;
 
-export const DEFAULT_NEON_MODELS = ["gemini-4-neon"] as const;
+export const DEFAULT_NEON_MODELS = ["glm-5.4"] as const;
 
 export const DEFAULT_GEMINI_SAFETY_NET_MODELS = [
-  "gemini-3.8-flash",
+  "qwen3.8-flash",
 ] as const;
 
 const MODEL_ID_RE = /^[a-zA-Z0-9._-]+$/;
-const HYDROGEN_MODEL_RE = /^gemini-[0-9.]+-hydrogen(?:$|[-_.])/i;
-const MODERN_NO_BUDGET_MODEL_RE = /^gemini-(?:4|3\.8)(?:$|[-_.])/i;
-
-export function isHydrogenModel(model: string): boolean {
-  const clean = String(model ?? "").trim().replace(/^models\//, "");
-  return HYDROGEN_MODEL_RE.test(clean);
-}
-
-function isModernNoBudgetModel(model: string): boolean {
-  const clean = String(model ?? "").trim().replace(/^models\//, "");
-  return MODERN_NO_BUDGET_MODEL_RE.test(clean);
-}
 
 interface ModelHealthEntry {
   cooldownUntil: number;
@@ -173,7 +153,7 @@ export function buildGeminiModelCascade(opts?: {
 
   const configuredHydrogen = parseModelList(opts?.hydrogenModels);
 
-  // Lead with public Gemini 4 Hydrogen, falling back to Gemini 4 Neon and Gemini 3.8 Flash.
+  // Lead with the primary tier, then the secondary tier and the fast safety net.
   const rawOrder: string[] = [
     opts?.hydrogenModel?.trim() || DEFAULT_HYDROGEN_MODELS[0],
     ...configuredHydrogen,
@@ -369,42 +349,32 @@ interface StreamTimeouts {
   totalTimeoutMs: number;
 }
 
-function getModelStreamTimeouts(model: string, mode: GeminiCallMode): StreamTimeouts {
-  if (isHydrogenModel(model)) {
-    // Active Gemini 4 Hydrogen family:
-    // with `includeThoughts: true`, first SSE thought chunk arrives in ~1.9–2.6s and
-    // full 45-op 3D voxel blueprints complete in ~18–45s.
-    return {
-      firstChunkTimeoutMs: mode === "critic" ? 12_000 : 18_000,
-      idleChunkTimeoutMs: 28_000,
-      totalTimeoutMs: mode === "critic" ? 40_000 : mode === "director" ? 52_000 : 72_000,
-    };
-  }
-  if (model.startsWith("gemini-4-neon")) {
-    return {
-      firstChunkTimeoutMs: mode === "critic" ? 14_000 : 22_000,
-      idleChunkTimeoutMs: 28_000,
-      totalTimeoutMs: mode === "critic" ? 38_000 : mode === "director" ? 48_000 : 62_000,
-    };
-  }
+function getModelStreamTimeouts(mode: GeminiCallMode): StreamTimeouts {
+  // Bailian reasoning models think before the JSON body arrives; a full 45-op voxel
+  // blueprint with critic review takes ~1-3 minutes.
   return {
-    firstChunkTimeoutMs: mode === "critic" ? 12_000 : 16_000,
-    idleChunkTimeoutMs: 24_000,
-    totalTimeoutMs: mode === "critic" ? 36_000 : mode === "director" ? 46_000 : 52_000,
+    firstChunkTimeoutMs: 30_000,
+    idleChunkTimeoutMs: 90_000,
+    totalTimeoutMs: mode === "critic" ? 150_000 : mode === "director" ? 240_000 : 300_000,
   };
 }
 
-type ThinkingConfigStrategy =
-  | { kind: "native_thoughts" }
-  | { kind: "budget"; budget: number }
-  | { kind: "none" };
+const CONTENT_FILTER_RE = /data_inspection_failed|content_filter|sensitive|inappropriate/i;
 
 interface SseAccumulator {
-  nonThoughtText: string;
-  allText: string;
+  text: string;
   blockReason: string | null;
   streamError: string | null;
   finishReason: string | null;
+}
+
+function mapFinishReason(finishReason: string | null | undefined): {
+  finishReason: string | null;
+  blockReason: string | null;
+} {
+  if (!finishReason) return { finishReason: null, blockReason: null };
+  if (CONTENT_FILTER_RE.test(finishReason)) return { finishReason, blockReason: "SAFETY" };
+  return { finishReason: finishReason === "length" ? "MAX_TOKENS" : finishReason, blockReason: null };
 }
 
 function consumeSseLine(rawLine: string, acc: SseAccumulator): void {
@@ -414,12 +384,8 @@ function consumeSseLine(rawLine: string, acc: SseAccumulator): void {
   if (!payload || payload === "[DONE]") return;
 
   let ev: {
-    error?: { code?: number; message?: string; status?: string };
-    promptFeedback?: { blockReason?: string };
-    candidates?: {
-      finishReason?: string;
-      content?: { parts?: { text?: string; thought?: boolean }[] };
-    }[];
+    error?: { code?: string; message?: string };
+    choices?: { finish_reason?: string | null; delta?: { content?: string | null } | null }[];
   };
   try {
     ev = JSON.parse(payload);
@@ -429,52 +395,54 @@ function consumeSseLine(rawLine: string, acc: SseAccumulator): void {
   }
 
   if (ev.error) {
-    acc.streamError = `SSE ${ev.error.code ?? ""} ${ev.error.status ?? ""}: ${ev.error.message ?? "stream error"}`.trim();
+    const reason = `${ev.error.code ?? ""} ${ev.error.message ?? "stream error"}`.trim();
+    if (CONTENT_FILTER_RE.test(reason)) acc.blockReason = "SAFETY";
+    else acc.streamError = reason;
     return;
   }
-  if (ev.promptFeedback?.blockReason) {
-    acc.blockReason = ev.promptFeedback.blockReason;
+
+  const choice = ev.choices?.[0];
+  if (choice?.finish_reason) {
+    const mapped = mapFinishReason(choice.finish_reason);
+    acc.finishReason = mapped.finishReason;
+    if (mapped.blockReason) acc.blockReason = mapped.blockReason;
   }
-  const cand = ev.candidates?.[0];
-  if (cand?.finishReason) {
-    acc.finishReason = cand.finishReason;
-  }
-  for (const part of cand?.content?.parts ?? []) {
-    if (typeof part.text === "string") {
-      acc.allText += part.text;
-      if (!part.thought) {
-        acc.nonThoughtText += part.text;
-      }
-    }
-  }
+  const content = choice?.delta?.content;
+  if (typeof content === "string") acc.text += content;
 }
 
-function buildGenerationConfig(opts: {
-  temperature?: number;
-  maxOutputTokens: number;
-  thinking: ThinkingConfigStrategy;
-  useJsonMimeType: boolean;
-}): Record<string, unknown> {
-  const generationConfig: Record<string, unknown> = {
-    maxOutputTokens: opts.maxOutputTokens,
-  };
-  if (typeof opts.temperature === "number") {
-    generationConfig.temperature = opts.temperature;
+function buildChatMessages(
+  systemPrompt: string,
+  userParts: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  const images: Record<string, unknown>[] = [];
+  let text = "";
+  for (const part of userParts) {
+    const inlineData = part.inlineData as { mimeType?: string; data?: string } | undefined;
+    if (inlineData?.data && inlineData.mimeType) {
+      images.push({
+        type: "image_url",
+        image_url: { url: `data:${inlineData.mimeType};base64,${inlineData.data}` },
+      });
+    } else if (typeof part.text === "string") {
+      text += part.text;
+    }
   }
-  if (opts.useJsonMimeType) {
-    generationConfig.responseMimeType = "application/json";
+  return [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: images.length > 0 ? [...images, { type: "text", text }] : text },
+  ];
+}
+
+function describeHttpError(status: number, body: string): string {
+  let detail = body.slice(0, 160);
+  try {
+    const err = (JSON.parse(body) as { error?: { code?: string; message?: string } }).error;
+    if (err) detail = `${err.code ?? ""} ${err.message ?? ""}`.trim().slice(0, 160);
+  } catch {
+    // Non-JSON error body: keep the raw prefix
   }
-  if (opts.thinking.kind === "native_thoughts") {
-    generationConfig.thinkingConfig = {
-      includeThoughts: true,
-    };
-  } else if (opts.thinking.kind === "budget" && opts.thinking.budget > 0) {
-    generationConfig.thinkingConfig = {
-      thinkingBudget: opts.thinking.budget,
-      includeThoughts: true,
-    };
-  }
-  return generationConfig;
+  return `HTTP ${status}: ${detail}`;
 }
 
 type SingleAttemptOutcome =
@@ -493,17 +461,23 @@ type SingleAttemptOutcome =
       reason: string;
     };
 
-async function streamSingleModelAttempt(opts: {
+interface ChatAttemptOpts {
   model: string;
   apiKey: string;
   systemPrompt: string;
   userParts: Record<string, unknown>[];
   temperature?: number;
   maxOutputTokens: number;
-  thinking: ThinkingConfigStrategy;
-  useJsonMimeType: boolean;
+  useJsonMode: boolean;
+  stream: boolean;
   timeouts: StreamTimeouts;
-}): Promise<SingleAttemptOutcome> {
+}
+
+/**
+ * Single Bailian chat-completion attempt. Streaming keeps the idle/first-byte timeouts honest;
+ * the non-streaming mode is the rescue path for intermediaries that drop HTTP 200 SSE bodies.
+ */
+async function chatCompletionAttempt(opts: ChatAttemptOpts): Promise<SingleAttemptOutcome> {
   const t0 = Date.now();
   const controller = new AbortController();
   let abortReason = "aborted";
@@ -513,10 +487,13 @@ async function streamSingleModelAttempt(opts: {
     controller.abort();
   }, opts.timeouts.totalTimeoutMs);
 
-  let firstChunkTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-    abortReason = `FirstByteTimeout(${opts.timeouts.firstChunkTimeoutMs}ms)`;
-    controller.abort();
-  }, opts.timeouts.firstChunkTimeoutMs);
+  let firstChunkTimer: ReturnType<typeof setTimeout> | null = null;
+  if (opts.stream) {
+    firstChunkTimer = setTimeout(() => {
+      abortReason = `FirstByteTimeout(${opts.timeouts.firstChunkTimeoutMs}ms)`;
+      controller.abort();
+    }, opts.timeouts.firstChunkTimeoutMs);
+  }
 
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   const resetIdleTimer = (): void => {
@@ -539,29 +516,37 @@ async function streamSingleModelAttempt(opts: {
     }
   };
 
+  let firstChunkMs = -1;
+  const toOutcome = (acc: SseAccumulator): SingleAttemptOutcome => {
+    clearAllTimers();
+    if (acc.streamError) {
+      return { ok: false, reason: redactSecrets(acc.streamError, [opts.apiKey]) };
+    }
+    return {
+      ok: true,
+      rawText: acc.text.trim(),
+      blockReason: acc.blockReason,
+      finishReason: acc.finishReason,
+      firstChunkMs: firstChunkMs >= 0 ? firstChunkMs : Math.max(1, Date.now() - t0),
+    };
+  };
+
   let receivedHttp200 = false;
   try {
-    // Security invariant: API key MUST only be sent via x-goog-api-key header, NEVER in URL query parameters
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(opts.model)}:streamGenerateContent?alt=sse`;
-    const generationConfig = buildGenerationConfig({
-      temperature: opts.temperature,
-      maxOutputTokens: opts.maxOutputTokens,
-      thinking: opts.thinking,
-      useJsonMimeType: opts.useJsonMimeType,
-    });
-
-    const res = await fetch(endpoint, {
+    const res = await fetch(`${BAILIAN_BASE_URL}/chat/completions`, {
       method: "POST",
       signal: controller.signal,
       headers: {
         "content-type": "application/json",
-        "x-goog-api-key": opts.apiKey,
-        "User-Agent": "aistudio-build",
+        authorization: `Bearer ${opts.apiKey}`,
       },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: opts.systemPrompt }] },
-        contents: [{ role: "user", parts: opts.userParts }],
-        generationConfig,
+        model: opts.model,
+        messages: buildChatMessages(opts.systemPrompt, opts.userParts),
+        max_tokens: opts.maxOutputTokens,
+        ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+        ...(opts.useJsonMode ? { response_format: { type: "json_object" } } : {}),
+        ...(opts.stream ? { stream: true } : {}),
       }),
     });
 
@@ -572,11 +557,36 @@ async function streamSingleModelAttempt(opts: {
         ok: false,
         httpStatus: res.status,
         errorBody: errBody,
-        reason: `HTTP ${res.status}: ${redactSecrets(errBody.slice(0, 160), [opts.apiKey])}`,
+        reason: redactSecrets(describeHttpError(res.status, errBody), [opts.apiKey]),
       };
     }
 
     receivedHttp200 = true;
+
+    if (!opts.stream) {
+      const payload = (await res.json()) as {
+        error?: { code?: string; message?: string };
+        choices?: { finish_reason?: string | null; message?: { content?: string | null } | null }[];
+      };
+      if (payload.error) {
+        clearAllTimers();
+        return {
+          ok: false,
+          reason: redactSecrets(
+            `${payload.error.code ?? ""} ${payload.error.message ?? "request error"}`.trim(),
+            [opts.apiKey],
+          ),
+        };
+      }
+      const choice = payload.choices?.[0];
+      const mapped = mapFinishReason(choice?.finish_reason);
+      return toOutcome({
+        text: typeof choice?.message?.content === "string" ? choice.message.content : "",
+        blockReason: mapped.blockReason,
+        streamError: null,
+        finishReason: mapped.finishReason,
+      });
+    }
 
     if (!res.body) {
       clearAllTimers();
@@ -585,15 +595,8 @@ async function streamSingleModelAttempt(opts: {
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    const acc: SseAccumulator = {
-      nonThoughtText: "",
-      allText: "",
-      blockReason: null,
-      streamError: null,
-      finishReason: null,
-    };
+    const acc: SseAccumulator = { text: "", blockReason: null, streamError: null, finishReason: null };
 
-    let firstChunkMs = -1;
     let buffer = "";
 
     while (true) {
@@ -614,11 +617,7 @@ async function streamSingleModelAttempt(opts: {
           consumeSseLine(line, acc);
           if (acc.streamError) {
             await reader.cancel().catch(() => {});
-            clearAllTimers();
-            return {
-              ok: false,
-              reason: redactSecrets(acc.streamError, [opts.apiKey]),
-            };
+            return toOutcome(acc);
           }
         }
       }
@@ -632,20 +631,7 @@ async function streamSingleModelAttempt(opts: {
       }
     }
 
-    clearAllTimers();
-
-    if (acc.streamError) {
-      return { ok: false, reason: redactSecrets(acc.streamError, [opts.apiKey]) };
-    }
-
-    const rawText = acc.nonThoughtText.trim() || acc.allText.trim();
-    return {
-      ok: true,
-      rawText,
-      blockReason: acc.blockReason,
-      finishReason: acc.finishReason,
-      firstChunkMs: firstChunkMs >= 0 ? firstChunkMs : Date.now() - t0,
-    };
+    return toOutcome(acc);
   } catch (err) {
     clearAllTimers();
     const aborted = controller.signal.aborted;
@@ -658,95 +644,6 @@ async function streamSingleModelAttempt(opts: {
   }
 }
 
-/**
- * Non-streaming `:generateContent` fallback for cases where an intermediary/edge proxy drops an
- * HTTP 200 SSE stream mid-transfer (`terminated` / empty stream body).
- */
-async function nonStreamSingleModelAttempt(opts: {
-  model: string;
-  apiKey: string;
-  systemPrompt: string;
-  userParts: Record<string, unknown>[];
-  temperature?: number;
-  maxOutputTokens: number;
-  thinking: ThinkingConfigStrategy;
-  useJsonMimeType: boolean;
-  timeoutMs: number;
-}): Promise<SingleAttemptOutcome> {
-  const t0 = Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
-
-  try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(opts.model)}:generateContent`;
-    const generationConfig = buildGenerationConfig({
-      temperature: opts.temperature,
-      maxOutputTokens: opts.maxOutputTokens,
-      thinking: opts.thinking,
-      useJsonMimeType: opts.useJsonMimeType,
-    });
-
-    const res = await fetch(endpoint, {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "content-type": "application/json",
-        "x-goog-api-key": opts.apiKey,
-        "User-Agent": "aistudio-build",
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: opts.systemPrompt }] },
-        contents: [{ role: "user", parts: opts.userParts }],
-        generationConfig,
-      }),
-    });
-
-    clearTimeout(timer);
-
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => "");
-      return {
-        ok: false,
-        httpStatus: res.status,
-        errorBody: errBody,
-        reason: `HTTP ${res.status}: ${redactSecrets(errBody.slice(0, 160), [opts.apiKey])}`,
-      };
-    }
-
-    const payload = (await res.json()) as {
-      promptFeedback?: { blockReason?: string };
-      candidates?: {
-        finishReason?: string;
-        content?: { parts?: { text?: string; thought?: boolean }[] };
-      }[];
-    };
-
-    const cand = payload.candidates?.[0];
-    let nonThought = "";
-    let allText = "";
-    for (const part of cand?.content?.parts ?? []) {
-      if (typeof part.text === "string") {
-        allText += part.text;
-        if (!part.thought) nonThought += part.text;
-      }
-    }
-
-    return {
-      ok: true,
-      rawText: nonThought.trim() || allText.trim(),
-      blockReason: payload.promptFeedback?.blockReason ?? null,
-      finishReason: cand?.finishReason ?? null,
-      firstChunkMs: Date.now() - t0,
-    };
-  } catch (err) {
-    clearTimeout(timer);
-    const msg = controller.signal.aborted
-      ? `NonStreamTimeout(${opts.timeoutMs}ms)`
-      : redactSecrets(err, [opts.apiKey]);
-    return { ok: false, reason: msg };
-  }
-}
-
 async function runResilientModelAttempt(opts: {
   model: string;
   mode: GeminiCallMode;
@@ -755,114 +652,66 @@ async function runResilientModelAttempt(opts: {
   userParts: Record<string, unknown>[];
   temperature: number;
   requestedMaxOutputTokens: number;
-  requestedThinkingBudget: number;
   timeouts: StreamTimeouts;
   priorTransportDrops: number;
 }): Promise<SingleAttemptOutcome> {
-  const hydrogen = isHydrogenModel(opts.model);
-  const modernNoBudget = isModernNoBudgetModel(opts.model);
-  let maxOutputTokens =
-    hydrogen || modernNoBudget
-      ? Math.max(opts.requestedMaxOutputTokens, opts.mode === "sculpt" ? 32_768 : 16_384)
-      : opts.requestedMaxOutputTokens;
+  // Thinking tokens count against max_tokens on Bailian, so keep generous headroom.
+  let maxOutputTokens = Math.max(
+    opts.requestedMaxOutputTokens,
+    opts.mode === "sculpt" ? 32_768 : 16_384,
+  );
+  let temperature: number | undefined = opts.temperature;
+  let useJsonMode = true;
 
-  // Hydrogen, Gemini 4, and Gemini 3.8 models use native thinking without `thinkingBudget`
-  // (`thinkingBudget` returns HTTP 400 on `gemini-4-neon` and `gemini-3.8-flash`), and omit
-  // deprecated `temperature` on Gemini 4 / 3.8 models.
-  let thinking: ThinkingConfigStrategy =
-    hydrogen || modernNoBudget
-      ? { kind: "native_thoughts" }
-      : opts.requestedThinkingBudget > 0
-        ? { kind: "budget", budget: opts.requestedThinkingBudget }
-        : { kind: "none" };
-  let temperature: number | undefined = modernNoBudget ? undefined : opts.temperature;
-  let useJsonMimeType = true;
+  const attempt = (stream: boolean): Promise<SingleAttemptOutcome> =>
+    chatCompletionAttempt({
+      model: opts.model,
+      apiKey: opts.apiKey,
+      systemPrompt: opts.systemPrompt,
+      userParts: opts.userParts,
+      temperature,
+      maxOutputTokens,
+      useJsonMode,
+      stream,
+      timeouts: opts.timeouts,
+    });
 
-  let res = await streamSingleModelAttempt({
-    model: opts.model,
-    apiKey: opts.apiKey,
-    systemPrompt: opts.systemPrompt,
-    userParts: opts.userParts,
-    temperature,
-    maxOutputTokens,
-    thinking,
-    useJsonMimeType,
-    timeouts: opts.timeouts,
-  });
+  let res = await attempt(true);
 
   // Self-healing HTTP 400 parameter compatibility retries on the SAME model (up to 3 quick adjustments)
   for (let compatPass = 0; compatPass < 3 && !res.ok && res.httpStatus === 400 && res.errorBody; compatPass++) {
     const body = res.errorBody;
     let adjusted = false;
 
-    if (thinking.kind !== "none" && /thinking|thought/i.test(body)) {
-      thinking = { kind: "none" };
-      adjusted = true;
-    } else if (temperature !== undefined && /temperature|sampling/i.test(body)) {
+    if (temperature !== undefined && /temperature/i.test(body)) {
       temperature = undefined;
       adjusted = true;
-    } else if (maxOutputTokens > 16_384 && /max_?output_?tokens|output.*token|token.*limit/i.test(body)) {
+    } else if (maxOutputTokens > 16_384 && /max_?tokens|token/i.test(body)) {
       maxOutputTokens = 16_384;
       adjusted = true;
-    } else if (useJsonMimeType && /response_?mime_?type|mime.*type|application\/json/i.test(body)) {
-      useJsonMimeType = false;
+    } else if (useJsonMode && /response_format|json_object|json mode/i.test(body)) {
+      useJsonMode = false;
       adjusted = true;
     }
 
     if (!adjusted) break;
-
-    res = await streamSingleModelAttempt({
-      model: opts.model,
-      apiKey: opts.apiKey,
-      systemPrompt: opts.systemPrompt,
-      userParts: opts.userParts,
-      temperature,
-      maxOutputTokens,
-      thinking,
-      useJsonMimeType,
-      timeouts: opts.timeouts,
-    });
+    res = await attempt(true);
   }
 
-  // If SSE stream body was dropped mid-transfer after HTTP 200 (or multiple SSE transport drops occurred),
-  // rescue on the same active Hydrogen model via non-streaming `:generateContent`.
+  // If the SSE stream body was dropped mid-transfer after HTTP 200 (or repeatedly), rescue
+  // on the same model via a non-streaming request.
   if (
     !res.ok &&
     res.transportDropped &&
-    hydrogen &&
     (res.reason === "Empty response stream body" || opts.priorTransportDrops >= 1)
   ) {
-    res = await nonStreamSingleModelAttempt({
-      model: opts.model,
-      apiKey: opts.apiKey,
-      systemPrompt: opts.systemPrompt,
-      userParts: opts.userParts,
-      temperature,
-      maxOutputTokens,
-      thinking,
-      useJsonMimeType,
-      timeoutMs: Math.min(50_000, opts.timeouts.totalTimeoutMs),
-    });
+    res = await attempt(false);
   }
 
   // If a thinking-heavy response hit MAX_TOKENS truncation, retry once with 65,536 token headroom
-  if (
-    res.ok &&
-    (hydrogen || modernNoBudget) &&
-    res.finishReason === "MAX_TOKENS" &&
-    maxOutputTokens < 65_536
-  ) {
-    res = await streamSingleModelAttempt({
-      model: opts.model,
-      apiKey: opts.apiKey,
-      systemPrompt: opts.systemPrompt,
-      userParts: opts.userParts,
-      temperature,
-      maxOutputTokens: 65_536,
-      thinking,
-      useJsonMimeType,
-      timeouts: opts.timeouts,
-    });
+  if (res.ok && res.finishReason === "MAX_TOKENS" && maxOutputTokens < 65_536) {
+    maxOutputTokens = 65_536;
+    res = await attempt(true);
   }
 
   return res;
@@ -882,6 +731,7 @@ export async function callGeminiWithFallbacks(opts: {
   imageMimeType?: string;
   extraImages?: { mimeType: string; data: string }[];
   temperature?: number;
+  /** Ignored: Bailian models manage their own thinking. */
   thinkingBudget?: number;
   maxOutputTokens?: number;
   maxCascadeMs?: number;
@@ -901,18 +751,10 @@ export async function callGeminiWithFallbacks(opts: {
     overrideModels: opts.overrideModels,
   });
 
-  const now = Date.now();
-  let models: string[];
-  if (opts.overrideModels && opts.overrideModels.length > 0) {
-    models = [...baseCascade];
-  } else {
-    const hydrogenTier = baseCascade.filter((m) => isHydrogenModel(m));
-    const safetyNetTier = baseCascade.filter((m) => !isHydrogenModel(m));
-    models = [
-      ...orderTierByHealth(hydrogenTier, now),
-      ...orderTierByHealth(safetyNetTier, now),
-    ];
-  }
+  const models: string[] =
+    opts.overrideModels && opts.overrideModels.length > 0
+      ? [...baseCascade]
+      : orderTierByHealth(baseCascade, Date.now());
 
   const userParts: Record<string, unknown>[] = [];
   if (opts.imageBase64 && opts.imageMimeType) {
@@ -940,7 +782,7 @@ export async function callGeminiWithFallbacks(opts: {
   const cascadeStart = Date.now();
   const maxCascadeMs =
     opts.maxCascadeMs ??
-    (mode === "critic" ? 55_000 : mode === "director" ? 75_000 : 145_000);
+    (mode === "critic" ? 200_000 : mode === "director" ? 300_000 : 420_000);
 
   const attempts: GeminiAttemptRecord[] = [];
   const attemptedSet = new Set<string>();
@@ -957,8 +799,7 @@ export async function callGeminiWithFallbacks(opts: {
 
     attemptedSet.add(model);
     const attemptStart = Date.now();
-    const timeouts = getModelStreamTimeouts(model, mode);
-    const desiredThinking = opts.thinkingBudget ?? (mode === "critic" ? 512 : 1024);
+    const timeouts = getModelStreamTimeouts(mode);
 
     const res = await runResilientModelAttempt({
       model,
@@ -968,7 +809,6 @@ export async function callGeminiWithFallbacks(opts: {
       userParts,
       temperature: opts.temperature ?? 0.42,
       requestedMaxOutputTokens: opts.maxOutputTokens ?? 12_288,
-      requestedThinkingBudget: desiredThinking,
       timeouts,
       priorTransportDrops,
     });
@@ -986,7 +826,12 @@ export async function callGeminiWithFallbacks(opts: {
       });
 
       // If the API key itself is rejected as invalid, abort cascade immediately rather than stalling across 25 more models
-      if (res.reason && /API_KEY_INVALID|API key not valid|key not found|invalid api key/i.test(res.reason)) {
+      if (
+        res.reason &&
+        /API_KEY_INVALID|API key not valid|key not found|invalid.?api.?key|incorrect.?api.?key/i.test(
+          res.reason,
+        )
+      ) {
         break;
       }
 
@@ -1089,7 +934,7 @@ export async function callGeminiWithFallbacks(opts: {
     .join(" | ");
   throw new Error(
     redactSecrets(
-      `All ${attempts.length}/${models.length} Hydrogen/Gemini cascade models failed [${mode}]: ${trace}`,
+      `All ${attempts.length}/${models.length} Bailian cascade models failed [${mode}]: ${trace}`,
       [opts.apiKey],
     ),
   );

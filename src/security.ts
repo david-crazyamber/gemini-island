@@ -116,6 +116,8 @@ export function isAllowedAppletOrigin(origin: string): boolean {
     return false;
   }
   if (ALLOWED_STATIC_ORIGINS.has(origin)) return true;
+  // Local dev server (vite on loopback http)
+  if (/^http:\/\/(?:localhost|127\.0\.0\.1):\d+$/.test(origin)) return true;
   try {
     const parsed = new URL(origin);
     if (parsed.protocol !== "https:") {

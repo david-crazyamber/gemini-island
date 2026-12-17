@@ -63,15 +63,15 @@ export function sanitizeLiveFeed(raw: unknown): LiveFeedSpec | null {
 }
 
 function wmoToWord(code: number): string {
-  if (code === 0) return "Clear";
-  if (code === 1 || code === 2) return "Fair";
-  if (code === 3) return "Cloudy";
-  if (code >= 45 && code <= 48) return "Misty";
-  if (code >= 51 && code <= 67) return "Rain";
-  if (code >= 71 && code <= 77) return "Snow";
-  if (code >= 80 && code <= 82) return "Showers";
-  if (code >= 95) return "Storm";
-  return "Mild";
+  if (code === 0) return "晴";
+  if (code === 1 || code === 2) return "大体晴朗";
+  if (code === 3) return "多云";
+  if (code >= 45 && code <= 48) return "薄雾";
+  if (code >= 51 && code <= 67) return "有雨";
+  if (code >= 71 && code <= 77) return "降雪";
+  if (code >= 80 && code <= 82) return "阵雨";
+  if (code >= 95) return "雷暴";
+  return "温和";
 }
 
 function degToCardinal(deg: number): string {
@@ -86,21 +86,21 @@ function computeMoonReading(now: number): LiveFeedReading {
   const daysSince = (now - knownNewMoonMs) / 86_400_000;
   const phase = ((daysSince % synodicDays) + synodicDays) % synodicDays / synodicDays;
   const illum = Math.round(0.5 * (1 - Math.cos(phase * Math.PI * 2)) * 100);
-  let label = "New Moon";
-  if (phase < 0.04 || phase > 0.96) label = "New Moon";
-  else if (phase < 0.22) label = "Waxing Crescent";
-  else if (phase < 0.28) label = "First Quarter";
-  else if (phase < 0.46) label = "Waxing Gibbous";
-  else if (phase < 0.54) label = "Full Moon";
-  else if (phase < 0.72) label = "Waning Gibbous";
-  else if (phase < 0.78) label = "Last Quarter";
-  else label = "Waning Crescent";
+  let label = "新月";
+  if (phase < 0.04 || phase > 0.96) label = "新月";
+  else if (phase < 0.22) label = "娥眉月";
+  else if (phase < 0.28) label = "上弦月";
+  else if (phase < 0.46) label = "盈凸月";
+  else if (phase < 0.54) label = "满月";
+  else if (phase < 0.72) label = "亏凸月";
+  else if (phase < 0.78) label = "下弦月";
+  else label = "残月";
 
   const shortWord = label.split(" ")[0];
   return {
     kind: "moon",
     badge: `${shortWord} · ${illum}%`,
-    summary: `Moon · ${label} (${illum}% lit)`,
+    summary: `月亮 · ${label}（亮度 ${illum}%）`,
     value: illum,
     updatedAt: now,
   };
@@ -124,7 +124,7 @@ function computeTimeReading(spec: LiveFeedSpec, now: number): LiveFeedReading {
   return {
     kind: "time",
     badge: `${hhmm} · ${place}`,
-    summary: `${place} Time · ${hhmm}`,
+    summary: `${place} 时间 · ${hhmm}`,
     updatedAt: now,
   };
 }
@@ -159,7 +159,7 @@ async function fetchSingleFeed(spec: LiveFeedSpec): Promise<LiveFeedReading> {
       reading = {
         kind: "surf",
         badge: `${h.toFixed(1)}m @ ${p}s`,
-        summary: `${place} Surf · ${h.toFixed(1)}m swell @ ${p}s (${dir})`,
+        summary: `${place} 海浪 · 浪高 ${h.toFixed(1)}m @ ${p}s（${dir}）`,
         value: h,
         updatedAt: now,
       };
@@ -175,7 +175,7 @@ async function fetchSingleFeed(spec: LiveFeedSpec): Promise<LiveFeedReading> {
       reading = {
         kind: "wind",
         badge: `${spd} km/h ${dir}`,
-        summary: `${place} Wind · ${spd} km/h ${dir}`,
+        summary: `${place} 风况 · ${spd} km/h ${dir}`,
         value: spd,
         updatedAt: now,
       };
@@ -192,7 +192,7 @@ async function fetchSingleFeed(spec: LiveFeedSpec): Promise<LiveFeedReading> {
       reading = {
         kind: "iss",
         badge: `ISS ${Math.abs(ilat).toFixed(0)}°${ns} ${Math.abs(ilon).toFixed(0)}°${ew}`,
-        summary: `ISS Overhead · ${Math.abs(ilat).toFixed(1)}°${ns}, ${Math.abs(ilon).toFixed(1)}°${ew}`,
+        summary: `ISS 过境 · ${Math.abs(ilat).toFixed(1)}°${ns}, ${Math.abs(ilon).toFixed(1)}°${ew}`,
         updatedAt: now,
       };
     } else {
@@ -208,7 +208,7 @@ async function fetchSingleFeed(spec: LiveFeedSpec): Promise<LiveFeedReading> {
       reading = {
         kind: "weather",
         badge: `${temp}°C · ${cond}`,
-        summary: `${place} Weather · ${temp}°C, ${cond} (${wind} km/h wind)`,
+        summary: `${place} 天气 · ${temp}°C，${cond}（风速 ${wind} km/h）`,
         value: temp,
         updatedAt: now,
       };
@@ -221,15 +221,15 @@ async function fetchSingleFeed(spec: LiveFeedSpec): Promise<LiveFeedReading> {
     return reading;
   } catch {
     if (spec.kind === "surf") {
-      return { kind: "surf", badge: "1.1m @ 8s", summary: `${place} Surf · 1.1m @ 8s`, value: 1.1, updatedAt: now };
+      return { kind: "surf", badge: "1.1m @ 8s", summary: `${place} 海浪 · 浪高 1.1m @ 8s`, value: 1.1, updatedAt: now };
     }
     if (spec.kind === "wind") {
-      return { kind: "wind", badge: "14 km/h NE", summary: `${place} Wind · 14 km/h NE`, value: 14, updatedAt: now };
+      return { kind: "wind", badge: "14 km/h NE", summary: `${place} 风况 · 14 km/h NE`, value: 14, updatedAt: now };
     }
     if (spec.kind === "iss") {
-      return { kind: "iss", badge: "ISS · In Orbit", summary: "ISS · 408 km orbit", updatedAt: now };
+      return { kind: "iss", badge: "ISS · 轨道中", summary: "ISS · 408 km 轨道", updatedAt: now };
     }
-    return { kind: "weather", badge: "21°C · Fair", summary: `${place} Weather · 21°C, Fair`, value: 21, updatedAt: now };
+    return { kind: "weather", badge: "21°C · 晴", summary: `${place} 天气 · 21°C，晴`, value: 21, updatedAt: now };
   }
 }
 

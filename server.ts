@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import stream from "node:stream";
 import url from "node:url";
@@ -24,6 +25,49 @@ import { WorldStore } from "./src/world_store";
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = "0.0.0.0";
+
+/**
+ * All persistent project data lives under <project>/data (override with DATA_DIR):
+ *   - data/world-state.json     runtime world state (all placements, paths, telemetry)
+ *   - data/live_world_seed.json seed world copied from src/data on first run
+ * WORLD_STATE_PATH still wins when explicitly set.
+ */
+function ensureDataDir(): string {
+  const configured = process.env.DATA_DIR?.trim();
+  const dir = configured ? path.resolve(configured) : path.resolve(__dirname, "data");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function resolveWorldStatePath(dataDir: string): string {
+  const explicit = process.env.WORLD_STATE_PATH?.trim();
+  const target = explicit ? path.resolve(explicit) : path.join(dataDir, "world-state.json");
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  if (!fs.existsSync(target)) {
+    const legacy = path.join(os.tmpdir(), "geminisland-aistudio-world-v1.json");
+    if (fs.existsSync(legacy)) {
+      try {
+        fs.copyFileSync(legacy, target);
+        console.log(`[data] migrated legacy world state -> ${target}`);
+      } catch (err) {
+        console.warn(`[data] could not migrate legacy world state: ${String(err)}`);
+      }
+    }
+  }
+  return target;
+}
+
+function ensureSeedCopy(dataDir: string): void {
+  const seedTarget = path.join(dataDir, "live_world_seed.json");
+  const seedSource = path.resolve(__dirname, "src", "data", "live_world_seed.json");
+  if (!fs.existsSync(seedTarget) && fs.existsSync(seedSource)) {
+    try {
+      fs.copyFileSync(seedSource, seedTarget);
+    } catch (err) {
+      console.warn(`[data] could not copy seed world: ${String(err)}`);
+    }
+  }
+}
 
 type NodeIncomingReq = {
   method?: string;
@@ -196,12 +240,17 @@ function tryServeStaticFile(req: NodeIncomingReq, res: NodeServerRes, rootDir: s
 
 export async function startServer(customPort?: number) {
   const mpHub = new MultiplayerHub();
+  const dataDir = ensureDataDir();
+  const worldStatePath = resolveWorldStatePath(dataDir);
+  ensureSeedCopy(dataDir);
+  console.log(`[data] directory=${dataDir} worldState=${worldStatePath}`);
 
   const worldStore = new WorldStore({
     getEnv: () => resolveRuntimeEnv(),
     onBroadcast: (payload) => {
       mpHub.broadcastWorldEvent(payload);
     },
+    persistPath: worldStatePath,
   });
 
   async function handleApiRequest(

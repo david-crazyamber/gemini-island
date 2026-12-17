@@ -1,3 +1,4 @@
+import "./i18n.js";
 import { createMeadowWorldEngine } from "./voxel/meadow_engine.js";
 import { createCharacterBuilderController } from "./character_builder.js";
 import { createMultiplayerClient } from "./multiplayer_client.js";
@@ -131,7 +132,7 @@ function showToast(text, durationMs = 4200) {
 
 function renderActiveJobLabel() {
   if (buildingPillSub) {
-    buildingPillSub.textContent = "Being built with Gemini 4 Hydrogen";
+    buildingPillSub.textContent = "Being built with Qwen on Bailian";
   }
   if (!activeJob) {
     buildingPillLabel.textContent = "Approving query…";
@@ -586,7 +587,7 @@ function syncDockUI() {
   readyGotoBtn.hidden = true;
   locateMineBtn.hidden = true;
 
-  if (myCreationId && uiState !== "ready") {
+  if (myCreationId && uiState === "idle") {
     uiState = "placed";
   }
 
@@ -624,6 +625,7 @@ function syncDockUI() {
       break;
     }
     case "placed": {
+      addBtn.hidden = false;
       locateMineBtn.hidden = false;
       const mine = worldData?.creations?.find((c) => c.id === myCreationId);
       locateMineLabel.textContent = mine ? `Locate · ${mine.name}` : "Locate yours";
@@ -714,11 +716,6 @@ promptInput.addEventListener("input", () => {
 addBtn.addEventListener("click", () => {
   if (engine.isFirstPerson()) {
     engine.setDragMode("pan");
-  }
-  if (myCreationId) {
-    uiState = "placed";
-    syncDockUI();
-    return;
   }
   hoverCard.hidden = true;
   engine.setPreviewPrompt(promptInput.value);
@@ -914,7 +911,7 @@ sculptBtn.addEventListener("click", async () => {
   sculptBtn.disabled = true;
   buildingPillLabel.textContent = "Approving query…";
   if (buildingPillSub) {
-    buildingPillSub.textContent = "Being built with Gemini 4 Hydrogen";
+    buildingPillSub.textContent = "Being built with Qwen on Bailian";
   }
   syncDockUI();
 

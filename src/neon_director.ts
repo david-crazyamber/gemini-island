@@ -1704,7 +1704,7 @@ Double-check your reasoning carefully, then output STRICT JSON ONLY:
 {
   "approved": true | false,
   "violationCategory": "none" | "anti_ai_or_datacentre" | "specific_tech_company" | "political_or_patriotic" | "inflammatory_or_offensive",
-  "detectedSubject": "concise factual summary of what the text and/or image depicts (include any brand names, flags, politicians, or protest themes if present)",
+  "detectedSubject": "ONLY what the text and/or image depicts, in a few words (e.g. 'a red bicycle by a fence'). Name brand names, flags, politicians, or protest themes ONLY if they actually appear. Never mention the rules, and never state that something is absent (no 'no brands', 'no protests').",
   "reason": "If approved: 'Approved by Orchestration Agent.' If rejected: a polite, clear 1-sentence explanation of why this creation cannot be added to GeminIsland."
 }`;
 
@@ -1810,7 +1810,7 @@ export async function approveBuildQueryWithOrchestrator(opts: {
   } catch (err) {
     safeLogWarn("orchestrator_query_approval_failed", err, [opts.apiKey]);
     const redacted = redactSecrets(err, [opts.apiKey]);
-    if (/API_KEY_INVALID|API key not valid|invalid api key|key not found/i.test(redacted)) {
+    if (/API_KEY_INVALID|API key not valid|invalid.?api.?key|key not found/i.test(redacted)) {
       return {
         approved: false,
         retryable: false,

@@ -1,11 +1,10 @@
-import { GoogleGenAI, Type } from "@google/genai";
-import { extractJsonObject, isHydrogenModel, parseModelList } from "./gemini_models";
+import { BAILIAN_BASE_URL, extractJsonObject, parseModelList } from "./gemini_models";
 import { redactSecrets, safeLogWarn, sanitizePlainText } from "./security";
 
+// qwen4-max reads the board reliably with thinking off; flash is the fallback.
 export const DEFAULT_FLASH_LITE_MODELS = [
-  "gemini-4-hydrogen",
-  "gemini-3.8-flash",
-  "gemini-4-neon",
+  "qwen4-max",
+  "qwen3.8-flash",
 ] as const;
 
 export type MinigameAiKind = "tic_tac_toe" | "connect_four";
@@ -25,7 +24,6 @@ export interface MinigameMoveResult {
 }
 
 let cachedFlashLiteModel: string | null = null;
-const skipThinkingConfigModels = new Set<string>();
 
 function buildFlashLiteModelOrder(configured?: string): string[] {
   const custom = parseModelList(configured);
@@ -59,7 +57,7 @@ function formatTicTacToePrompt(board: number[], validMoves: number[], creationNa
   ].join("\n");
 
   const systemPrompt = [
-    "You are Gemini Flash-Lite, playing Naughts & Crosses (Tic-Tac-Toe) at a stone park game table in GeminIsland (a sunlit 3D voxel village).",
+    "You are the park-table AI, playing Naughts & Crosses (Tic-Tac-Toe) at a stone park game table in GeminIsland (a sunlit 3D voxel village).",
     "You play 'O'. The human visitor plays 'X'.",
     "Play sharp, competitive Naughts & Crosses:",
     "1. If you have 2 'O's in a row/column/diagonal with an open 3rd cell, take the winning move immediately.",
@@ -99,7 +97,7 @@ function formatConnectFourPrompt(grid: number[][], validCols: number[], creation
   const landingDesc = validCols.map((c) => `col ${c} (lands at r${grid[c].indexOf(0)})`).join(", ");
 
   const systemPrompt = [
-    "You are Gemini Flash-Lite, playing 7x6 Connect Four on an outdoor voxel frame in GeminIsland.",
+    "You are the park-table AI, playing 7x6 Connect Four on an outdoor voxel frame in GeminIsland.",
     "You play 'O' (Gold). The human visitor plays 'X' (Red). Gravity drops each disc to the lowest empty row in the chosen column.",
     "Play strong tactical Connect Four:",
     "1. If dropping 'O' in any legal column completes 4-in-a-row horizontally, vertically, or diagonally, play that winning column immediately.",
@@ -125,7 +123,6 @@ async function callSingleFlashLiteModel(opts: {
   apiKey: string;
   systemPrompt: string;
   userPrompt: string;
-  withZeroThinking: boolean;
   timeoutMs: number;
 }): Promise<{
   ok: true;
@@ -133,72 +130,53 @@ async function callSingleFlashLiteModel(opts: {
 } | {
   ok: false;
   httpStatus?: number;
-  errorBody?: string;
   reason: string;
 }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
   try {
-    const ai = new GoogleGenAI({
-      apiKey: opts.apiKey || process.env.GEMINI_API_KEY || "",
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
+    const res = await fetch(`${BAILIAN_BASE_URL}/chat/completions`, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${opts.apiKey}`,
       },
-    });
-    const hydrogen = isHydrogenModel(opts.model);
-    const isNoTempModel = /^gemini-(?:4|3\.8)/i.test(opts.model);
-    const config: Record<string, unknown> = {
-      systemInstruction: opts.systemPrompt,
-      ...(isNoTempModel ? {} : { temperature: 0.3 }),
-      maxOutputTokens: hydrogen ? 2048 : 128,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          move: { type: Type.INTEGER },
-          quip: { type: Type.STRING },
-        },
-        required: ["move"],
-      },
-      abortSignal: controller.signal,
-    };
-    if (opts.withZeroThinking && !isNoTempModel && !hydrogen) {
-      config.thinkingConfig = /^gemini-3/i.test(opts.model)
-        ? { thinkingLevel: "MINIMAL" }
-        : { thinkingBudget: 0 };
-    }
-
-    const response = await ai.models.generateContent({
-      model: opts.model,
-      contents: opts.userPrompt,
-      config,
+      body: JSON.stringify({
+        model: opts.model,
+        messages: [
+          { role: "system", content: opts.systemPrompt },
+          { role: "user", content: opts.userPrompt },
+        ],
+        temperature: 0.3,
+        max_tokens: 256,
+        response_format: { type: "json_object" },
+        // A board move needs no reasoning.
+        enable_thinking: false,
+      }),
     });
     clearTimeout(timer);
 
-    const parts = response?.candidates?.[0]?.content?.parts ?? [];
-    let nonThought = "";
-    let all = "";
-    for (const p of parts) {
-      if (typeof p.text === "string") {
-        all += p.text;
-        if (!p.thought) nonThought += p.text;
-      }
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      return { ok: false, httpStatus: res.status, reason: `HTTP ${res.status}: ${errBody.slice(0, 140)}` };
     }
-    return {
-      ok: true,
-      rawText: nonThought.trim() || all.trim() || (response.text ?? "").trim(),
+
+    const payload = (await res.json()) as {
+      choices?: { message?: { content?: string | null } | null }[];
     };
+    const content = payload.choices?.[0]?.message?.content;
+    if (typeof content !== "string") {
+      return { ok: false, reason: "Empty chat completion content" };
+    }
+    return { ok: true, rawText: content.trim() };
   } catch (err) {
     clearTimeout(timer);
     const errText = redactSecrets(err, [opts.apiKey]);
-    const statusMatch = errText.match(/\b(400|403|404|429|500|503)\b/);
-    const parsedStatus = statusMatch ? Number(statusMatch[1]) : undefined;
+    const statusMatch = errText.match(/\b(400|401|403|404|429|500|503)\b/);
     return {
       ok: false,
-      httpStatus: parsedStatus,
-      errorBody: errText,
+      httpStatus: statusMatch ? Number(statusMatch[1]) : undefined,
       reason: controller.signal.aborted ? `Timeout(${opts.timeoutMs}ms)` : errText.slice(0, 140),
     };
   }
@@ -291,33 +269,13 @@ export async function chooseMoveWithGeminiFlashLite(opts: {
   const errors: string[] = [];
 
   for (const model of models) {
-    const tryZeroThinking = !skipThinkingConfigModels.has(model);
-    let res = await callSingleFlashLiteModel({
+    const res = await callSingleFlashLiteModel({
       model,
       apiKey: opts.apiKey,
       systemPrompt,
       userPrompt,
-      withZeroThinking: tryZeroThinking,
-      timeoutMs: 4_500,
+      timeoutMs: 8_000,
     });
-
-    if (
-      tryZeroThinking &&
-      !res.ok &&
-      res.httpStatus === 400 &&
-      res.errorBody &&
-      /thinking|schema/i.test(res.errorBody)
-    ) {
-      skipThinkingConfigModels.add(model);
-      res = await callSingleFlashLiteModel({
-        model,
-        apiKey: opts.apiKey,
-        systemPrompt,
-        userPrompt,
-        withZeroThinking: false,
-        timeoutMs: 4_500,
-      });
-    }
 
     if (!res.ok) {
       errors.push(`${model}(${res.reason})`);

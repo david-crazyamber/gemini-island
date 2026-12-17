@@ -205,9 +205,9 @@ const SCULPTOR_SYSTEM_PROMPT = `You are Master Voxel Sculptor Hydrogen, creating
 8. OUTPUT STRICT JSON ONLY:
 {
   "safe": true,
-  "extractedSubject": "concise phrase of what was extracted/sculpted",
+  "extractedSubject": "concise phrase of what was extracted/sculpted (name ONLY what is depicted; never mention content rules or state that something prohibited is absent)",
   "name": "Clear 2-4 Word Object Title",
-  "description": "Concise 1-sentence statement (under 115 characters) of WHAT this thing is and WHAT its purpose, role, or intention is in the town (e.g. 'Giant defense mecha circling the outer perimeter to protect everyone inside.' or 'Open-pit rare-earth mine extracting minerals for the city.'). NEVER describe visual appearance, colors, wall materials, or architecture ('tall black walls', 'two-storey red-brick with arched windows') — viewers can already see how it looks!",
+  "description": "Concise 1-sentence statement (under 115 characters) of WHAT this thing is and WHAT its purpose, role, or intention is in the town (e.g. 'Giant defense mecha circling the outer perimeter to protect everyone inside.' or 'Open-pit rare-earth mine extracting minerals for the city.'). NEVER describe visual appearance, colors, wall materials, or architecture ('tall black walls', 'two-storey red-brick with arched windows') — viewers can already see how it looks! Never mention content rules or state that something prohibited is absent.",
   "category": "vehicle" | "creature" | "building" | "prop" | "aircraft" | "watercraft",
   "scaleClass": "tiny" | "small" | "medium" | "large" | "colossal",
   "liveFeed": null,
@@ -314,7 +314,7 @@ export async function sculptWithNeon(
   if (!first) {
     safeLogError("sculpt_round1_deferred_retry", lastRound1Err, [apiKey]);
     const redactedErr = redactSecrets(lastRound1Err, [apiKey]);
-    const isAuthFailure = /API_KEY_INVALID|API key not valid|invalid api key|key not found/i.test(
+    const isAuthFailure = /API_KEY_INVALID|API key not valid|invalid.?api.?key|key not found/i.test(
       redactedErr,
     );
     if (isAuthFailure) {
@@ -405,7 +405,8 @@ export async function sculptWithNeon(
   const candidates: CandidateAttempt[] = [current];
 
   const MAX_CRITIC_RETRIES = 2;
-  const MAX_LOOP_BUDGET_MS = 78_000;
+  // Generous enough for one refinement pass on slower reasoning models (~2-3 min per sculpt pass).
+  const MAX_LOOP_BUDGET_MS = 240_000;
 
   for (let retry = 1; retry <= MAX_CRITIC_RETRIES; retry++) {
     const needsVolume = current.rawVoxels < 160;
